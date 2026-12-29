@@ -1,6 +1,6 @@
-const CACHE_NAME = 'ogretmen-defteri-v3';
+const CACHE_NAME = 'ogretmen-defteri-v4';
 const ASSETS = [
-  './', './index.html', './manifest.json',
+  './', './index.html', './manifest.json', './firebase-config.js',
   './icon-192.png', './icon-512.png', './icon-maskable-512.png'
 ];
 
@@ -22,20 +22,34 @@ self.addEventListener('activate', (event) => {
   self.clients.claim();
 });
 
-// Önbellekten anında yanıt ver (internet olmasa da uygulama hemen açılsın),
-// aynı anda arka planda internetten güncel sürümü çekip bir sonraki açılış için
-// önbelleği tazele. Yani: çevrimdışıyken de çalışır, çevrimiçiyken kendini günceller.
+// Sadece kendi dosyalarımızı ve Firebase SDK dosyalarını (çevrimdışı açılış için) yönet.
+// Firestore / Auth ağ istekleri service worker'dan GEÇMEZ (senkron bozulmasın diye).
 self.addEventListener('fetch', (event) => {
-  if(event.request.method !== 'GET') return;
+  const req = event.request;
+  if(req.method !== 'GET') return;
+  const url = new URL(req.url);
+  const sameOrigin = url.origin === self.location.origin;
+  const isFirebaseSdk = url.hostname === 'www.gstatic.com' && url.pathname.startsWith('/firebasejs/');
+  if(!sameOrigin && !isFirebaseSdk) return;
+
+  const put = (response) => {
+    if(response && response.ok){
+      const copy = response.clone();
+      caches.open(CACHE_NAME).then((cache) => cache.put(req, copy)).catch(()=>{});
+    }
+    return response;
+  };
+
+  // Ayar dosyası: önce internet (değişiklik hemen görünsün), yoksa önbellek
+  if(sameOrigin && url.pathname.endsWith('/firebase-config.js')){
+    event.respondWith(fetch(req).then(put).catch(() => caches.match(req)));
+    return;
+  }
+
+  // Diğerleri: önbellekten anında aç (internet olmasa da), arka planda tazele
   event.respondWith(
-    caches.match(event.request).then((cached) => {
-      const network = fetch(event.request).then((response) => {
-        if(response && response.ok){
-          const copy = response.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy)).catch(()=>{});
-        }
-        return response;
-      }).catch(() => cached);
+    caches.match(req).then((cached) => {
+      const network = fetch(req).then(put).catch(() => cached);
       return cached || network;
     })
   );

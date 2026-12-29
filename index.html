@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
 <title>Öğretmen Defterim</title>
 <link rel="manifest" href="manifest.json">
+<script src="firebase-config.js"></script>
 <meta name="theme-color" content="#1F3B33">
 <link rel="icon" href="icons/icon-192.png">
 <link rel="apple-touch-icon" href="icons/icon-192.png">
@@ -317,6 +318,11 @@ table.ezbertable th, table.ezbertable td{white-space:nowrap;border-bottom:1px so
 .print-desk{border:1px solid #999;border-radius:6px;padding:6px;font-size:11px;min-height:46px;}
 .print-desk b{display:block;margin-bottom:3px;font-size:10px;color:#555;}
 
+/* BULUT */
+.cloudbtn{width:100%;margin-top:10px;background:rgba(228,177,63,0.14);border:1px solid rgba(228,177,63,0.4);color:#F3DFA9;padding:9px 10px;border-radius:8px;font-size:12px;font-weight:700;white-space:nowrap;}
+.cloudbtn:hover{background:rgba(228,177,63,0.24);}
+@media(max-width:900px){.cloudbtn{width:auto;margin:0 0 0 8px;}}
+
 /* TOAST */
 .toast{
   position:fixed;left:50%;bottom:28px;transform:translateX(-50%) translateY(20px);
@@ -399,6 +405,7 @@ function loadDB(){
 function saveDB(){
   try{
     localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
+    try{ if(window.cloud && window.cloud.notifyLocalChange) window.cloud.notifyLocalChange(); }catch(e2){}
     return true;
   }catch(e){
     console.error('saveDB failed', e);
@@ -466,7 +473,7 @@ function classColor(cls){ return cls.color || COLORS[db.classes.indexOf(cls) % C
 function initials(name){ return name.trim().split(/\s+/).map(w=>w[0]).slice(0,2).join('').toUpperCase(); }
 function newClassObj(name){
   return {
-    id: uid(), name, color: COLORS[db.classes.length % COLORS.length], createdAt: todayISO(),
+    id: uid(), name, color: COLORS[db.classes.length % COLORS.length], createdAt: todayISO(), createdTs: Date.now(),
     students: [], behavior: [], notes: [], reminders: [], suras: [],
     seating: Array.from({length:20}, ()=>[null,null])
   };
@@ -696,7 +703,11 @@ function showToast(msg){
   clearTimeout(showToast._t);
   showToast._t = setTimeout(()=>{ el.classList.remove('show'); }, 1600);
 }
-function closeModal(){ document.getElementById('overlay').classList.remove('open'); }
+let pendingRerender = false;
+function closeModal(){
+  document.getElementById('overlay').classList.remove('open');
+  if(pendingRerender){ pendingRerender = false; render(); }
+}
 document.getElementById('overlay').addEventListener('click', e=>{ if(e.target.id==='overlay') closeModal(); });
 
 /* ---------- PRINT ---------- */
@@ -732,6 +743,7 @@ function render(){
           </button>`).join('')}
         <button class="newclassbtn" data-action="newClass">+ Yeni Sınıf</button>
       </div>
+      <button class="cloudbtn" id="cloudBtn" data-action="openCloud">${cloudLabel()}</button>
       <div class="sidebar-foot">
         <button data-action="exportData">⇩ Yedekle</button>
         <button data-action="shareBackup">📤 Paylaş</button>
@@ -851,6 +863,89 @@ function renderMain(){
 /* =========================================================
    HOME
    ========================================================= */
+/* ---------- BULUT (Firebase) DURUMU ---------- */
+const CLOUD_CFG_OK = !!(window.FIREBASE_CONFIG && window.FIREBASE_CONFIG.apiKey && !/^BURAYA/i.test(String(window.FIREBASE_CONFIG.apiKey)));
+let cloudStatus = window.cloudStatus || { state: CLOUD_CFG_OK ? 'loading' : 'unconfigured', email:null, lastSync:0, message:'', pending:0 };
+function cloudLabel(){
+  const st = cloudStatus.state;
+  if(st==='unconfigured') return '☁️ Bulut: kurulmadı';
+  if(st==='loading') return '☁️ Bulut yükleniyor…';
+  if(st==='signedout') return '☁️ Giriş yap (senkron)';
+  if(st==='syncing') return '⏳ Eşitleniyor…';
+  if(st==='offline') return '📴 Çevrimdışı' + (cloudStatus.pending ? ` · ${cloudStatus.pending} bekliyor` : '');
+  if(st==='error') return '⚠️ Bulut hatası';
+  return '☁️ Eşitlendi';
+}
+function cloudStatusText(){
+  const cs = cloudStatus;
+  const t = cs.lastSync ? new Date(cs.lastSync).toLocaleTimeString('tr-TR',{hour:'2-digit',minute:'2-digit'}) : '';
+  if(cs.state==='synced') return '✓ Eşitlendi' + (t ? ` (son: ${t})` : '');
+  if(cs.state==='syncing') return '⏳ Eşitleniyor…';
+  if(cs.state==='offline') return '📴 Çevrimdışı — internet gelince otomatik eşitlenecek' + (cs.pending ? ` (${cs.pending} değişiklik bekliyor)` : '');
+  if(cs.state==='error') return '⚠️ ' + (cs.message || 'Bir hata oluştu');
+  if(cs.state==='loading') return 'Bulut hizmeti yükleniyor…';
+  return 'Giriş yapılmadı';
+}
+function cloudErrorText(e){
+  const code = (e && e.code) || '';
+  const map = {
+    'auth/invalid-credential':'E-posta veya şifre hatalı.',
+    'auth/wrong-password':'Şifre hatalı.',
+    'auth/user-not-found':'Bu e-posta ile kayıtlı hesap yok. "Hesap Oluştur"a dokun.',
+    'auth/email-already-in-use':'Bu e-posta zaten kayıtlı. "Giriş Yap"a dokun.',
+    'auth/weak-password':'Şifre en az 6 karakter olmalı.',
+    'auth/invalid-email':'E-posta adresi geçersiz.',
+    'auth/network-request-failed':'İnternet bağlantısı yok.',
+    'auth/too-many-requests':'Çok fazla deneme yapıldı, biraz bekleyip tekrar dene.',
+    'auth/operation-not-allowed':'Firebase\'de "E-posta/Şifre" girişi açılmamış (kurulum adım 2).',
+    'auth/unauthorized-domain':'Bu site adresi Firebase\'de yetkilendirilmemiş (kurulum adım 2).'
+  };
+  return map[code] || ((e && e.message) ? e.message : 'Bir hata oluştu') + (code ? ` (${code})` : '');
+}
+function renderCloudBanner(){
+  if(cloudStatus.state!=='signedout') return '';
+  return `<div class="card" style="background:#EAF1EC;border-color:#BFD6C6;margin-bottom:14px;">
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+      <span style="font-size:20px;">☁️</span>
+      <div style="flex:1;min-width:200px;"><b>Verilerini bulutta sakla, telefon ve tabletle senkron kullan.</b><div class="muted" style="font-size:12.5px;">Tarayıcı geçmişi silinse bile verilerin kaybolmaz.</div></div>
+      <button class="btn gold sm" data-action="openCloud">Giriş Yap / Hesap Oluştur</button>
+    </div>
+  </div>`;
+}
+function renderCloudModal(){
+  const cs = cloudStatus;
+  if(cs.state==='unconfigured') return `
+    <h3>☁️ Bulut Senkronizasyonu</h3>
+    <p class="muted" style="font-size:13px;">Henüz kurulmamış. <b>firebase-config.js</b> dosyasındaki Firebase ayarları doldurulunca burada giriş yapabileceksin.</p>
+    <div class="modal-actions"><button class="btn outline" data-action="closeModal">Kapat</button></div>`;
+  if(cs.email) return `
+    <h3>☁️ Bulut Senkronizasyonu</h3>
+    <p style="margin:0 0 6px;"><b>${escapeHtml(cs.email)}</b> hesabıyla bağlı.</p>
+    <div id="cloudStatusLine" class="muted" style="margin-bottom:10px;">${escapeHtml(cloudStatusText())}</div>
+    <p class="muted" style="font-size:12.5px;">Aynı hesapla telefonda/tablette giriş yaptığında veriler otomatik eşitlenir. Çıkış yapsan da bu cihazdaki veriler silinmez.</p>
+    <div id="cloudMsg" class="muted" style="font-size:12.5px;min-height:16px;"></div>
+    <div class="modal-actions" style="justify-content:space-between;">
+      <button class="btn red sm" data-action="cloudSignOut">Çıkış Yap</button>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="btn outline sm" data-action="closeModal">Kapat</button>
+        <button class="btn gold sm" data-action="cloudSyncNow">Şimdi Eşitle</button>
+      </div>
+    </div>`;
+  return `
+    <h3>☁️ Giriş / Hesap Oluştur</h3>
+    <p class="muted" style="font-size:13px;margin-top:-6px;">Telefon ve tablette <b>aynı e-posta ve şifreyle</b> giriş yap; veriler otomatik eşitlenir.</p>
+    <div class="formrow"><label>E-posta</label><input id="cloudEmail" type="email" autocomplete="username" data-enter="cloudSignIn"></div>
+    <div class="formrow"><label>Şifre (en az 6 karakter)</label><input id="cloudPass" type="password" autocomplete="current-password" data-enter="cloudSignIn"></div>
+    <div id="cloudMsg" style="font-size:12.5px;min-height:18px;color:var(--red);"></div>
+    <div class="modal-actions" style="justify-content:space-between;">
+      <button class="btn outline sm" data-action="cloudReset">Şifremi unuttum</button>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="btn outline sm" data-action="cloudSignUp">Hesap Oluştur</button>
+        <button class="btn gold sm" data-action="cloudSignIn">Giriş Yap</button>
+      </div>
+    </div>`;
+}
+
 function renderBackupBanner(){
   if(db.classes.length===0) return '';
   let last = 0;
@@ -890,6 +985,7 @@ function renderHome(){
       <div><h1>Ana Sayfa</h1><div class="desc">Genel durum ve yaklaşan hatırlatıcılar</div></div>
     </div>
     ${renderBackupBanner()}
+    ${renderCloudBanner()}
     <div class="grid cols-4" style="margin-bottom:18px;">
       <div class="statcard"><div class="num">${db.classes.length}</div><div class="lbl">Sınıf</div></div>
       <div class="statcard"><div class="num">${sumStudents()}</div><div class="lbl">Öğrenci</div></div>
@@ -1978,6 +2074,41 @@ function handleAction(ds, ev){
       break;
     }
 
+    /* ---- Bulut ---- */
+    case 'openCloud': return openModal(renderCloudModal());
+    case 'cloudSignIn': case 'cloudSignUp': {
+      const emailEl = document.getElementById('cloudEmail'), passEl = document.getElementById('cloudPass'), msg = document.getElementById('cloudMsg');
+      if(!emailEl || !passEl) break;
+      const email = emailEl.value.trim(), pw = passEl.value;
+      if(!email || !pw){ msg.style.color='var(--red)'; msg.textContent='E-posta ve şifre gir.'; break; }
+      if(!window.cloud || !window.cloud.signIn){ msg.style.color='var(--red)'; msg.textContent='Bulut hizmeti yüklenemedi. İnternet bağlantını kontrol edip tekrar dene.'; break; }
+      msg.style.color='var(--ink-soft)'; msg.textContent='Bağlanılıyor...';
+      (async ()=>{
+        try{
+          if(a==='cloudSignUp') await window.cloud.signUp(email, pw); else await window.cloud.signIn(email, pw);
+          closeModal(); showToast('☁️ Giriş yapıldı — veriler eşitleniyor');
+        }catch(e){ msg.style.color='var(--red)'; msg.textContent = cloudErrorText(e); }
+      })();
+      break;
+    }
+    case 'cloudReset': {
+      const emailEl = document.getElementById('cloudEmail'), msg = document.getElementById('cloudMsg');
+      const email = emailEl ? emailEl.value.trim() : '';
+      if(!email){ msg.style.color='var(--red)'; msg.textContent='Önce e-posta adresini yaz.'; break; }
+      if(!window.cloud || !window.cloud.resetPassword){ msg.style.color='var(--red)'; msg.textContent='Bulut hizmeti yüklenemedi.'; break; }
+      (async ()=>{
+        try{ await window.cloud.resetPassword(email); msg.style.color='var(--green)'; msg.textContent='Şifre sıfırlama e-postası gönderildi (spam klasörüne de bak).'; }
+        catch(e){ msg.style.color='var(--red)'; msg.textContent = cloudErrorText(e); }
+      })();
+      break;
+    }
+    case 'cloudSignOut':
+      if(window.cloud && window.cloud.signOut){ (async ()=>{ try{ await window.cloud.signOut(); }catch(e){} closeModal(); showToast('Çıkış yapıldı (veriler bu cihazda duruyor)'); })(); }
+      break;
+    case 'cloudSyncNow':
+      if(window.cloud && window.cloud.syncNow){ (async ()=>{ await window.cloud.syncNow(); const l=document.getElementById('cloudStatusLine'); if(l) l.textContent = cloudStatusText(); })(); }
+      break;
+
     case 'closeModal': closeModal(); break;
 
     case 'exportData': (async ()=>{ const toFolder = await downloadBackupFile(false); showToast(toFolder ? '✓ Seçtiğin klasöre kaydedildi' : '✓ Yedek indirildi'); })(); break;
@@ -2008,7 +2139,7 @@ function handleAction(ds, ev){
           try{
             const parsed = JSON.parse(reader.result);
             if(!parsed.classes) throw new Error('geçersiz');
-            if(confirm('Mevcut tüm veriler bu yedekle değiştirilecek. Emin misin?')){
+            if(confirm('Mevcut tüm veriler bu yedekle değiştirilecek.' + (cloudStatus.email ? ' Bulut hesabındaki veriler de bu yedekle değişecek.' : '') + ' Emin misin?')){
               db = parsed; migrateDB(); saveDB(); state.view='home'; render();
             }
           }catch(e){ alert('Dosya okunamadı. Geçerli bir yedek dosyası seçtiğinden emin ol.'); }
@@ -2102,6 +2233,28 @@ document.addEventListener('submit', e=>{
   handleSubmit(f, e);
 });
 
+/* ---------- BULUT KÖPRÜSÜ (senkron modülü bunu kullanır) ---------- */
+window.AppBridge = {
+  getDB: ()=>db,
+  persist: ()=>{ try{ localStorage.setItem(STORAGE_KEY, JSON.stringify(db)); }catch(e){} },
+  refresh: ()=>{
+    if(document.getElementById('overlay').classList.contains('open')) pendingRerender = true;
+    else render();
+  }
+};
+window.addEventListener('cloud-status', e=>{
+  cloudStatus = e.detail || cloudStatus;
+  const b = document.getElementById('cloudBtn'); if(b) b.textContent = cloudLabel();
+  const l = document.getElementById('cloudStatusLine'); if(l) l.textContent = cloudStatusText();
+  if(state.view==='home' && !document.getElementById('overlay').classList.contains('open')) renderMain();
+});
+document.addEventListener('keydown', e=>{
+  if(e.key==='Enter' && e.target && e.target.dataset && e.target.dataset.enter){
+    e.preventDefault();
+    handleAction({action:e.target.dataset.enter}, e);
+  }
+});
+
 render();
 setTimeout(maybeAutoBackup, 2500);
 
@@ -2109,6 +2262,267 @@ if('serviceWorker' in navigator){
   window.addEventListener('load', ()=>{
     navigator.serviceWorker.register('service-worker.js').catch(()=>{});
   });
+}
+</script>
+<script type="module">
+const FB_VER = '10.14.1';
+const SYNC_KEY = 'ogretmenDefteriSync_v1';
+const cfg = window.FIREBASE_CONFIG;
+const configured = !!(cfg && cfg.apiKey && !/^BURAYA/i.test(String(cfg.apiKey)) && cfg.projectId && !/^BURAYA/i.test(String(cfg.projectId)));
+const loadSdk = window.__loadSdk || ((name) => import(`https://www.gstatic.com/firebasejs/${FB_VER}/${name}.js`));
+
+function freshSt(uid){ return { uid: uid || null, init: false, sig: {}, remote: {}, tomb: {}, schedSig: '', schedRemote: 0 }; }
+function loadSt(){
+  try{ const v = JSON.parse(localStorage.getItem(SYNC_KEY)); if(v && typeof v === 'object' && v.sig) return v; }catch(e){}
+  return freshSt(null);
+}
+let st = loadSt();
+function saveSt(){ try{ localStorage.setItem(SYNC_KEY, JSON.stringify(st)); }catch(e){} }
+
+let user = null, ready = false, started = false, serverSynced = false, flushing = false, flushTimer = null, lastSync = 0;
+let A = null, F = null, auth = null, fs = null, unsubC = null, unsubM = null;
+let status = { state: configured ? 'loading' : 'unconfigured', email: null, lastSync: 0, message: '', pending: 0 };
+
+const bridge = () => window.AppBridge;
+function sigOf(c){ const { updatedAt, ...rest } = c; return JSON.stringify(rest); }
+function createdKey(c){ return c.createdTs || Date.parse(c.createdAt) || 0; }
+
+function pendingCount(){
+  const db = bridge().getDB(); let n = 0;
+  db.classes.forEach(c => { if((c.updatedAt || 0) > (st.remote[c.id] || 0)) n++; });
+  Object.keys(st.tomb).forEach(id => { if(st.tomb[id] > (st.remote[id] || 0)) n++; });
+  if((db.scheduleUpdatedAt || 0) > (st.schedRemote || 0)) n++;
+  return n;
+}
+function setStatus(state, message){
+  let pending = 0;
+  try{ if(user && bridge()) pending = pendingCount(); }catch(e){}
+  status = { state, email: user ? user.email : null, lastSync, message: message || '', pending };
+  window.cloudStatus = status;
+  window.dispatchEvent(new CustomEvent('cloud-status', { detail: status }));
+}
+
+/* Yerel değişiklikleri tespit et: sınıf içeriği değiştiyse updatedAt = şimdi */
+function scanLocal(){
+  const db = bridge().getDB();
+  const now = Date.now();
+  let changed = false;
+  // Koruma: cihazda hiç sınıf yokken bilinen çok sınıf varsa (veri silinmiş olabilir) bulutu silme, bulutla yeniden eşitle
+  if(db.classes.length === 0 && Object.keys(st.sig).length >= 2){
+    st.sig = {}; st.remote = {}; st.tomb = {}; st.schedSig = ''; st.schedRemote = 0; changed = true;
+    // Bulutla yeniden eşitle: dinleyicileri yeniden başlat (tam liste tekrar gelir)
+    setTimeout(() => { if(user){ stopListeners(); serverSynced = false; startListeners(); } }, 0);
+  }
+  const ids = new Set();
+  for(const c of db.classes){
+    ids.add(c.id);
+    const s = sigOf(c);
+    if(st.sig[c.id] === undefined){
+      if(!c.updatedAt) c.updatedAt = st.init ? now : 1;
+      st.sig[c.id] = s; delete st.tomb[c.id]; changed = true;
+    } else if(st.sig[c.id] !== s){
+      c.updatedAt = now; st.sig[c.id] = s; changed = true;
+    }
+  }
+  for(const id of Object.keys(st.sig)){
+    if(!ids.has(id)){ st.tomb[id] = now; delete st.sig[id]; changed = true; }
+  }
+  const ss = JSON.stringify(db.schedule || []);
+  if(!st.schedSig){
+    if(!db.scheduleUpdatedAt) db.scheduleUpdatedAt = (db.schedule || []).length ? (st.init ? now : 1) : 0;
+    st.schedSig = ss; changed = true;
+  } else if(st.schedSig !== ss){
+    db.scheduleUpdatedAt = now; st.schedSig = ss; changed = true;
+  }
+  if(!st.init){ st.init = true; changed = true; }
+  if(changed){ bridge().persist(); saveSt(); }
+}
+
+function withTimeout(p, ms){
+  let t;
+  return Promise.race([p, new Promise((_, rej) => { t = setTimeout(() => rej(new Error('Bağlantı zaman aşımına uğradı')), ms); })]).finally(() => clearTimeout(t));
+}
+
+/* Bekleyen yerel değişiklikleri buluta gönder */
+async function flush(){
+  if(!user || !serverSynced || flushing) return;
+  if(!navigator.onLine){ setStatus('offline'); return; }
+  flushing = true;
+  try{
+    scanLocal();
+    if(pendingCount() === 0){ if(!lastSync) lastSync = Date.now(); setStatus('synced'); return; }
+    setStatus('syncing');
+    const db = bridge().getDB();
+    const uid = user.uid;
+    for(const c of [...db.classes]){
+      if((c.updatedAt || 0) > (st.remote[c.id] || 0)){
+        const { updatedAt, ...rest } = c;
+        const data = JSON.stringify(rest);
+        if(data.length > 900000) throw new Error('Sınıf verisi çok büyük: ' + c.name);
+        await withTimeout(F.setDoc(F.doc(fs, 'users', uid, 'classes', c.id), { data, updatedAt, deleted: false }), 15000);
+        st.remote[c.id] = Math.max(st.remote[c.id] || 0, updatedAt); saveSt();
+      }
+    }
+    for(const id of Object.keys(st.tomb)){
+      const t = st.tomb[id];
+      if(t > (st.remote[id] || 0)){
+        await withTimeout(F.setDoc(F.doc(fs, 'users', uid, 'classes', id), { data: '', updatedAt: t, deleted: true }), 15000);
+        st.remote[id] = t; saveSt();
+      }
+    }
+    if((db.scheduleUpdatedAt || 0) > (st.schedRemote || 0)){
+      const u = db.scheduleUpdatedAt;
+      await withTimeout(F.setDoc(F.doc(fs, 'users', uid, 'meta', 'schedule'), { data: JSON.stringify(db.schedule || []), updatedAt: u }), 15000);
+      st.schedRemote = u; saveSt();
+    }
+    lastSync = Date.now();
+    setStatus('synced');
+  }catch(e){
+    console.error('sync flush', e);
+    setStatus(navigator.onLine ? 'error' : 'offline', e && e.message ? e.message : String(e));
+  }finally{
+    flushing = false;
+  }
+}
+
+/* Buluttan gelen sınıf değişikliklerini uygula (daha yeni olan kazanır) */
+function onClassesSnap(snap){
+  const db = bridge().getDB();
+  scanLocal();
+  let changed = false, structural = false;
+  for(const ch of snap.docChanges()){
+    if(ch.type === 'removed') continue;
+    const d = ch.doc;
+    if(d.metadata && d.metadata.hasPendingWrites) continue;
+    const id = d.id, r = d.data() || {}, ru = r.updatedAt || 0;
+    const idx = db.classes.findIndex(c => c.id === id);
+    const local = idx >= 0 ? db.classes[idx] : null;
+    const lu = local ? (local.updatedAt || 0) : 0;
+    if(r.deleted){
+      if(local){
+        if(ru >= lu){ db.classes.splice(idx, 1); delete st.sig[id]; st.remote[id] = ru; delete st.tomb[id]; changed = structural = true; }
+      } else {
+        st.remote[id] = Math.max(st.remote[id] || 0, ru);
+      }
+      continue;
+    }
+    let rc;
+    try{ rc = JSON.parse(r.data); }catch(e){ continue; }
+    rc.updatedAt = ru;
+    if(!local){
+      if((st.tomb[id] || 0) > ru) continue;
+      db.classes.push(rc); st.sig[id] = sigOf(rc); st.remote[id] = ru; delete st.tomb[id]; changed = structural = true;
+    } else if(lu < ru){
+      db.classes[idx] = rc; st.sig[id] = sigOf(rc); st.remote[id] = ru; changed = true;
+    } else if(lu === ru){
+      st.remote[id] = ru;
+    }
+  }
+  if(structural) db.classes.sort((a, b) => createdKey(a) - createdKey(b));
+  if(snap.metadata && !snap.metadata.fromCache) serverSynced = true;
+  if(changed){ bridge().persist(); bridge().refresh(); }
+  saveSt();
+  if(serverSynced) flush();
+}
+
+function onMetaSnap(snap){
+  const db = bridge().getDB();
+  scanLocal();
+  let changed = false;
+  for(const ch of snap.docChanges()){
+    if(ch.type === 'removed' || ch.doc.id !== 'schedule') continue;
+    if(ch.doc.metadata && ch.doc.metadata.hasPendingWrites) continue;
+    const r = ch.doc.data() || {}, ru = r.updatedAt || 0, lu = db.scheduleUpdatedAt || 0;
+    if(ru > lu){
+      try{ db.schedule = JSON.parse(r.data); }catch(e){ continue; }
+      db.scheduleUpdatedAt = ru; st.schedSig = JSON.stringify(db.schedule); st.schedRemote = ru; changed = true;
+    } else if(ru === lu){
+      st.schedRemote = ru;
+    }
+  }
+  if(changed){ bridge().persist(); bridge().refresh(); }
+  saveSt();
+  if(serverSynced) flush();
+}
+
+function onErr(e){
+  console.error('firestore', e);
+  const code = e && e.code;
+  setStatus('error', code === 'permission-denied' ? 'İzin reddedildi — Firestore kuralları yayınlanmamış olabilir' : ((e && e.message) || String(e)));
+}
+function stopListeners(){
+  try{ if(unsubC) unsubC(); }catch(e){}
+  try{ if(unsubM) unsubM(); }catch(e){}
+  unsubC = unsubM = null;
+}
+function startListeners(){
+  const uid = user.uid;
+  const opts = { includeMetadataChanges: true };
+  unsubC = F.onSnapshot(F.collection(fs, 'users', uid, 'classes'), opts, onClassesSnap, onErr);
+  unsubM = F.onSnapshot(F.collection(fs, 'users', uid, 'meta'), opts, onMetaSnap, onErr);
+}
+
+function onAuth(u){
+  stopListeners();
+  serverSynced = false;
+  user = u || null;
+  if(!u){ scanLocal(); setStatus('signedout'); return; }
+  if(st.uid && st.uid !== u.uid){ st = freshSt(u.uid); saveSt(); }
+  else if(!st.uid){ st.uid = u.uid; saveSt(); }
+  scanLocal();
+  setStatus(navigator.onLine ? 'syncing' : 'offline');
+  startListeners();
+}
+
+async function start(){
+  if(started) return;
+  started = true;
+  setStatus('loading');
+  try{
+    const [appM, authM, fsM] = await Promise.all([loadSdk('firebase-app'), loadSdk('firebase-auth'), loadSdk('firebase-firestore')]);
+    A = authM; F = fsM;
+    const app = appM.initializeApp(cfg);
+    auth = A.getAuth(app);
+    try{
+      fs = F.initializeFirestore(app, { localCache: F.persistentLocalCache({ tabManager: F.persistentMultipleTabManager() }) });
+    }catch(e){
+      fs = F.getFirestore(app);
+    }
+    ready = true;
+    window.cloud.signIn = (e, p) => A.signInWithEmailAndPassword(auth, e, p);
+    window.cloud.signUp = (e, p) => A.createUserWithEmailAndPassword(auth, e, p);
+    window.cloud.signOut = () => A.signOut(auth);
+    window.cloud.resetPassword = (e) => A.sendPasswordResetEmail(auth, e);
+    window.cloud.syncNow = async () => { if(!user) return; if(!serverSynced){ setStatus(navigator.onLine ? 'syncing' : 'offline'); return; } await flush(); };
+    A.onAuthStateChanged(auth, onAuth);
+  }catch(e){
+    started = false; ready = false;
+    console.error('cloud start', e);
+    if(navigator.onLine) setStatus('error', 'Bulut hizmeti yüklenemedi: ' + ((e && e.message) || e));
+    else setStatus('offline', 'İnternet yok');
+  }
+}
+
+window.cloud = {
+  configured,
+  notifyLocalChange(){
+    clearTimeout(flushTimer);
+    flushTimer = setTimeout(() => {
+      if(!ready) return;
+      try{ scanLocal(); }catch(e){ console.error(e); }
+      if(user) flush();
+    }, 1500);
+  },
+  getStatus: () => status
+};
+
+if(configured){
+  start();
+  window.addEventListener('online', () => { if(!ready) start(); else if(user) flush(); });
+  window.addEventListener('offline', () => { if(user) setStatus('offline'); });
+  document.addEventListener('visibilitychange', () => { if(!document.hidden && ready && user) flush(); });
+}else{
+  setStatus('unconfigured');
 }
 </script>
 </body>
